@@ -9,20 +9,17 @@ from unittest import mock
 import numpy as np
 from numpy.testing import assert_array_equal
 
-from py_pore_flow.network.network import initialize_pn, NetworkManager, PoreNetwork
-from py_pore_flow.output.diagnostics import (
+from py_pore_flow.network.network import NetworkManager, PoreNetwork, initialize_pn
+from py_pore_flow.output.diagnostics.data.diagnostics_info import DiagnosticsInfo
+from py_pore_flow.output.diagnostics.data.diagnostics_network import NETWORK_ARRAYS_NAME
+from py_pore_flow.output.diagnostics.data.diagnostics_throats_step import THROATS_FLOATS_NAME, THROATS_FLOATS_NDATA
+from py_pore_flow.output.diagnostics.diagnostics import Diagnostics, DiagnosticsWriter
+from py_pore_flow.output.diagnostics.utils.concatenated_memmaps import ConcatenatedMemMaps
+from py_pore_flow.output.diagnostics.utils.diagnostics_file_cache import FILE_EXTENSION, DiagnosticsFileCache
+from py_pore_flow.output.diagnostics.utils.diagnostics_io import (
     CORNER_SHAPE,
-    STEP_SCALAR_NAMES,
-    Diagnostics,
-    DiagnosticsInfo,
     DiagnosticsStateLoader,
     DiagnosticsStorer,
-    DiagnosticsWriter,
-    FILE_EXTENSION,
-    NETWORK_ARRAYS_NAME,
-    THROATS_FLOATS_NAME,
-    THROATS_FLOATS_NDATA,
-    open_chunks,
 )
 from py_pore_flow.parameters.parameter_manager import ParameterManager
 from py_pore_flow.simulation.simulation import calculate_initial_values
@@ -309,7 +306,7 @@ class DiagnosticsTests(unittest.TestCase):
         with mock.patch.object(DiagnosticsStorer, "N_STEPS", 100):
             storer = DiagnosticsStorer("shaped", n_elements, n_data, np.float64, self.path, item_shape=item_shape)
             for step in range(n_steps):
-                storer.save_state([value(step, 0), value(step, 1)])
+                storer._save_state([value(step, 0), value(step, 1)])
             storer.close()
 
         for step in range(n_steps):
@@ -344,7 +341,9 @@ class DiagnosticsTests(unittest.TestCase):
             [np.fromfile(path, dtype=np.float64).reshape(-1, cols) for path in chunk_paths], axis=0
         )
 
-        rows = open_chunks(self.path, THROATS_FLOATS_NAME, self.n_throats, THROATS_FLOATS_NDATA, np.float64)
+        rows = DiagnosticsFileCache(self.path).rows(
+            THROATS_FLOATS_NAME, self.n_throats, THROATS_FLOATS_NDATA, np.float64
+        )
         self.assertEqual(rows.shape, concatenated.shape)
         for step in range(concatenated.shape[0]):
             assert_array_equal(rows[step], concatenated[step])
@@ -355,7 +354,9 @@ class DiagnosticsTests(unittest.TestCase):
         # diagnostics directory, 12 times per read.
         self._write([4, 5], chunk_size=3)
 
-        with mock.patch("py_pore_flow.output.diagnostics.os.listdir", wraps=os.listdir) as listdir:
+        with mock.patch(
+            "py_pore_flow.output.diagnostics.utils.diagnostics_file_cache.os.listdir", wraps=os.listdir
+        ) as listdir:
             diagnostics = Diagnostics(self.path)
             diagnostics.cycle[0][0]
             after_first_step = listdir.call_count
@@ -404,24 +405,29 @@ class DiagnosticsTests(unittest.TestCase):
         self._write(cycles, chunk_size=3)
 
         diagnostics = Diagnostics(self.path)
-        self.assertEqual(diagnostics.step_scalars.shape, (sum(cycles), len(STEP_SCALAR_NAMES)))
+
+        offset = 0
+        for cycle, n_steps in enumerate(cycles):
+            for step in range(n_steps):
+                self.assertEqual(diagnostics.cycle[cycle][step].pc, step_pc(offset + step))
+                self.assertEqual(diagnostics.cycle[cycle][step].sw, step_sw(offset + step))
+            offset += n_steps
+
+    def test_step_scalars_of_a_cycle_cover_only_that_cycle(self):
+        # they are stored as one flat run over the whole simulation, so a cycle that took
+        # the lot would put every other cycle's steps on the heatmap X axis
+        cycles = [4, 5]
+        self._write(cycles, chunk_size=3)
+
+        diagnostics = Diagnostics(self.path)
 
         offset = 0
         for cycle, n_steps in enumerate(cycles):
             expected_pc = [step_pc(offset + step) for step in range(n_steps)]
             expected_sw = [step_sw(offset + step) for step in range(n_steps)]
-            assert_array_equal(diagnostics.step_axis(cycle, "pc"), expected_pc)
-            assert_array_equal(diagnostics.step_axis(cycle, "sw"), expected_sw)
+            assert_array_equal(diagnostics.cycle[cycle].pc, expected_pc)
+            assert_array_equal(diagnostics.cycle[cycle].sw, expected_sw)
             offset += n_steps
-
-    def test_step_scalars_are_absent_from_diagnostics_that_predate_them(self):
-        self._write([3], chunk_size=100)
-        os.remove(os.path.join(self.path, "step_scalars" + FILE_EXTENSION))
-
-        diagnostics = Diagnostics(self.path)
-        self.assertEqual(diagnostics.step_scalars.size, 0)
-        self.assertIsNone(diagnostics.step_axis(0, "pc"))
-        self.assertIsNone(diagnostics.step_axis(0, "not_a_scalar"))
 
     def test_close_releases_the_chunk_files(self):
         # the viewer has to let the mappings go: on Windows they lock the files, and the
@@ -435,6 +441,92 @@ class DiagnosticsTests(unittest.TestCase):
 
         shutil.rmtree(self.path)
         self.assertFalse(os.path.exists(self.path))
+
+
+# chunk row counts of the pieces a ConcatenatedMemMaps is built from: uneven on purpose, so
+# a boundary falls in the middle of the slices the tests take
+CONCATENATED_PIECES = [3, 4, 2]
+CONCATENATED_COLS = 5
+
+
+class ConcatenatedMemMapsTests(unittest.TestCase):
+    """Every supported index has to give what np.concatenate would have given."""
+
+    def setUp(self):
+        start = 0
+        self.pieces = []
+        for n_rows in CONCATENATED_PIECES:
+            size = n_rows * CONCATENATED_COLS
+            self.pieces.append(np.arange(start, start + size).reshape(n_rows, CONCATENATED_COLS))
+            start += size
+
+        self.expected = np.concatenate(self.pieces, axis=0)
+        self.rows = ConcatenatedMemMaps(self.pieces)
+
+    def _assert_matches(self, key):
+        assert_array_equal(np.asarray(self.rows[key]), self.expected[key])
+
+    def test_shape_and_length_match_the_concatenation(self):
+        self.assertEqual(self.rows.shape, self.expected.shape)
+        self.assertEqual(len(self.rows), len(self.expected))
+
+    def test_iterating_yields_every_row_in_order(self):
+        assert_array_equal(np.asarray(list(self.rows)), self.expected)
+
+    def test_a_single_row_matches_whichever_piece_holds_it(self):
+        for step in range(len(self.expected)):
+            self._assert_matches(step)
+
+    def test_a_negative_row_counts_back_from_the_end(self):
+        for step in range(-len(self.expected), 0):
+            self._assert_matches(step)
+
+    def test_a_row_past_the_end_raises(self):
+        # a negative index below -len is NOT checked and still reads from the last piece
+        with self.assertRaises(IndexError):
+            self.rows[len(self.expected)]
+
+    def test_a_row_and_a_column_slice_is_the_read_the_loaders_make(self):
+        # DiagnosticsStateLoader.data_view indexes exactly like this, once per property
+        for step in range(len(self.expected)):
+            self._assert_matches((step, slice(1, 4)))
+            self._assert_matches((step, 2))
+
+    def test_a_column_slice_over_every_row_keeps_both_axes(self):
+        # get_full_data reads a column block of every step at once; the column key used to
+        # be applied to the rows a second time, which silently returned the wrong block
+        self._assert_matches((slice(None), slice(1, 4)))
+        self._assert_matches((slice(1, 8), slice(1, 4)))
+        self._assert_matches((slice(1, 8), 2))
+
+    def test_a_row_slice_spans_the_pieces(self):
+        for start in range(len(self.expected) + 1):
+            for stop in range(start, len(self.expected) + 1):
+                self._assert_matches(slice(start, stop))
+
+    def test_an_empty_slice_keeps_the_column_axis(self):
+        self._assert_matches(slice(3, 3))
+
+    def test_a_slice_of_a_slice_still_matches(self):
+        sliced = self.rows[2:8]
+        assert_array_equal(np.asarray(sliced[1:4]), self.expected[2:8][1:4])
+        assert_array_equal(np.asarray(sliced[1]), self.expected[2:8][1])
+        assert_array_equal(np.asarray(sliced[:, 1:4]), self.expected[2:8][:, 1:4])
+
+    def test_a_numpy_integer_indexes_like_a_python_one(self):
+        # isinstance(np.int64(0), int) is False, and an unhandled key used to return None
+        for dtype in (np.int32, np.int64):
+            self._assert_matches(dtype(4))
+            assert_array_equal(np.asarray(self.rows[dtype(4), 1:4]), self.expected[4, 1:4])
+
+    def test_an_unsupported_key_raises_instead_of_returning_none(self):
+        for key in ([1, 2], Ellipsis, "step", 1.5):
+            with self.assertRaises(NotImplementedError):
+                self.rows[key]
+
+    def test_a_step_other_than_one_is_refused(self):
+        with self.assertRaises(NotImplementedError):
+            self.rows[::2]
 
 
 if __name__ == "__main__":

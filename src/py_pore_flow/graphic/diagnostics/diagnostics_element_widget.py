@@ -6,14 +6,21 @@ import pandas as pd
 import pyqtgraph as pg
 from PySide2 import QtCore, QtGui, QtWidgets
 
+from py_pore_flow.graphic.diagnostics.step_controller import StepController
 from py_pore_flow.graphic.element_graphic import ElementPlotter
 from py_pore_flow.graphic.network_plot import ElementNotFoundException, PorePlot, ThroatPlot
-
 
 # attributes DiagnosticsStateLoader sets on itself that are not per-element step data
 _LOADER_ATTRS = {"path", "step", "n_elements"}
 
 CYCLE_NAMES = ["drainage", "imbibition", "2nd_drainage"]
+
+# krel curve colors: water reads as blue, oil as a dark red
+KRW_COLOR = "#1565C0"
+KRO_COLOR = "#8B1A1A"
+
+# capillary pressure belongs to neither phase, so it stays a neutral slate gray
+PC_COLOR = "#455A64"
 
 
 class DiagnosticsElementWidget(QtWidgets.QFrame):
@@ -28,7 +35,355 @@ class DiagnosticsElementWidget(QtWidgets.QFrame):
         self._diagnostics_properties.set_cycle(0)
         self._diagnostics_properties.set_step(0)
 
-        network = self._diagnostics.network
+        # Krel
+        self.krel_widget = KrelWidget(self._diagnostics)
+
+        # Pressure curve
+        self.pressure_widget = PressureCurveWidget(self._diagnostics)
+
+        # Element geometry
+        self.element_widget = ElementWidget(self._diagnostics_properties)
+        self.element_widget.poreSelected.connect(lambda id: self.poreSelected.emit(id))
+        self.element_widget.throatSelected.connect(lambda id: self.throatSelected.emit(id))
+
+        # Tabs
+        plots_tab = QtWidgets.QTabWidget()
+        plots_tab.addTab(self.element_widget, "Element")
+        plots_tab.addTab(self.krel_widget, "Krel")
+        plots_tab.addTab(self.pressure_widget, "Pressure curve")
+        plots_tab.currentChanged.connect(self._on_tab_changed)
+
+        # Step control
+        self.step_controller = StepController(self._diagnostics)
+        self.step_controller.cycleChanged.connect(self._on_cycle_changed)
+        self.step_controller.stepChanged.connect(self._on_step_changed)
+
+        step_control_layout = QtWidgets.QFormLayout()
+        step_control_layout.addRow("Cycle:", self.step_controller.get_cycle_widget())
+        step_control_layout.addRow("Step:", self.step_controller.get_step_widget())
+        step_control_layout.addRow("", self.step_controller.get_status_widget())
+
+        # Layout
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(plots_tab)
+        layout.addLayout(step_control_layout)
+
+        self._refresh()
+
+    def select_pore(self, pore_id):
+        self.element_widget.select_pore(pore_id)
+
+    def select_throat(self, throat_id):
+        self.element_widget.select_throat(throat_id)
+
+    def _on_cycle_changed(self, cycle_id):
+        self._refresh()
+        self.krel_widget.set_cycle(cycle_id)
+        self.pressure_widget.set_cycle(cycle_id)
+
+    def _on_step_changed(self, step):
+        self._refresh()
+        self.krel_widget.set_step(step)
+        self.pressure_widget.set_step(step)
+
+    def _refresh(self):
+        self._diagnostics_properties.set_cycle(self.step_controller.get_cycle())
+        self._diagnostics_properties.set_step(self.step_controller.get_step())
+        self.element_widget.update()
+        self.networkChanged.emit()
+
+    def _on_tab_changed(self, tab_index):
+        if tab_index == 1:
+            self.krel_widget.initialize_plot()
+        else:
+            self.krel_widget.delete_plot()
+
+        if tab_index == 2:
+            self.pressure_widget.initialize_plot()
+        else:
+            self.pressure_widget.delete_plot()
+
+
+class KrelWidget(QtWidgets.QWidget):
+    """Relative permeability of one cycle, with the current step marked on both curves.
+
+    The plot is built when the tab is first shown and thrown away when it is left.
+    """
+
+    def __init__(self, diagnostics):
+        super().__init__()
+        self._diagnostics = diagnostics
+        self.cycle_id = 0
+        self.step = 0
+        self.plot_initialized = False
+
+        self._graphics = None
+        self._plot = None
+        self._krw_curve = None
+        self._kro_curve = None
+        self._krw_highlight = None
+        self._kro_highlight = None
+
+        self.log_y_check = QtWidgets.QCheckBox("Log")
+        self.log_y_check.setToolTip("Space the Krel axis logarithmically (positive values only)")
+        self.log_y_check.toggled.connect(self._on_log_y_toggled)
+
+        controls = QtWidgets.QHBoxLayout()
+        controls.addStretch(1)
+        controls.addWidget(self.log_y_check)
+
+        self._layout = QtWidgets.QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.addLayout(controls)
+
+    def set_cycle(self, cycle_id):
+        self.cycle_id = cycle_id
+        self._update_curves(self.cycle_id)
+        self._update_highlight(self.step)
+
+    def set_step(self, step):
+        self.step = step
+        self._update_highlight(self.step)
+
+    def initialize_plot(self):
+        if self.plot_initialized:
+            return
+
+        pg.setConfigOption("background", "w")
+        pg.setConfigOption("foreground", "k")
+
+        self._graphics = pg.GraphicsLayoutWidget()
+        self._plot = self._graphics.addPlot(left="Krel", bottom="Sw")
+        self._plot.showGrid(x=True, y=True, alpha=0.3)
+        self._plot.addLegend(offset=(-10, 10), brush=pg.mkBrush(255, 255, 255, 220), pen=pg.mkPen(200, 200, 200))
+
+        self._krw_curve = self._add_curve(KRW_COLOR, "Krw")
+        self._kro_curve = self._add_curve(KRO_COLOR, "Kro")
+        self._krw_highlight = self._add_highlight(KRW_COLOR)
+        self._kro_highlight = self._add_highlight(KRO_COLOR)
+        self._plot.setLogMode(y=self.log_y_check.isChecked())
+
+        self._layout.addWidget(self._graphics, 1)
+        self.plot_initialized = True
+
+        self._update_curves(self.cycle_id)
+        self._update_highlight(self.step)
+
+    def delete_plot(self):
+        if not self.plot_initialized:
+            return
+
+        self.plot_initialized = False
+
+        self._layout.removeWidget(self._graphics)
+        self._graphics.clear()
+        self._graphics.setParent(None)
+        self._graphics.deleteLater()
+
+        self._graphics = None
+        self._plot = None
+        self._krw_curve = None
+        self._kro_curve = None
+        self._krw_highlight = None
+        self._kro_highlight = None
+
+    def _add_curve(self, color, name):
+        curve = self._plot.plot(pen=pg.mkPen(color, width=2), name=name)
+        curve.curve.setSegmentedLineMode("off")
+        return curve
+
+    def _add_highlight(self, color):
+        highlight = self._plot.plot(
+            pen=None, symbol="o", symbolSize=11, symbolBrush=pg.mkBrush(color), symbolPen=pg.mkPen("w", width=2)
+        )
+        highlight.setZValue(10)
+        return highlight
+
+    def _on_log_y_toggled(self, checked):
+        if not self.plot_initialized:
+            return
+
+        self._plot.setLogMode(y=bool(checked))
+        self._plot.enableAutoRange()
+
+    def _update_curves(self, cycle_id):
+        if not self.plot_initialized:
+            return
+
+        x = self._diagnostics.cycle[cycle_id].sw
+
+        y = self._diagnostics.cycle[cycle_id].krw
+        self._plot_krw(x, y)
+        y = self._diagnostics.cycle[cycle_id].kro
+        self._plot_kro(x, y)
+
+    def _update_highlight(self, step):
+        if not self.plot_initialized:
+            return
+
+        sw = self._diagnostics.cycle[self.cycle_id].sw
+        if not 0 <= step < len(sw):
+            self._highlight_krw(np.nan, np.nan)
+            self._highlight_kro(np.nan, np.nan)
+            return
+
+        x = sw[step]
+
+        y = self._diagnostics.cycle[self.cycle_id].krw[step]
+        self._highlight_krw(x, y)
+        y = self._diagnostics.cycle[self.cycle_id].kro[step]
+        self._highlight_kro(x, y)
+
+    def _plot_krw(self, x, y):
+        self._set_curve(self._krw_curve, x, y)
+
+    def _plot_kro(self, x, y):
+        self._set_curve(self._kro_curve, x, y)
+
+    def _highlight_krw(self, x, y):
+        self._set_highlight(self._krw_highlight, x, y)
+
+    def _highlight_kro(self, x, y):
+        self._set_highlight(self._kro_highlight, x, y)
+
+    @staticmethod
+    def _set_curve(curve, x, y):
+        x = np.asarray(x, dtype=float).ravel()
+        y = np.asarray(y, dtype=float).ravel()
+
+        finite = np.isfinite(x) & np.isfinite(y)
+        curve.setData(x[finite], y[finite])
+
+    @staticmethod
+    def _set_highlight(highlight, x, y):
+        if not (np.isfinite(x) and np.isfinite(y)):
+            highlight.setData(np.empty(0), np.empty(0))
+            return
+        highlight.setData(np.array([float(x)]), np.array([float(y)]))
+
+
+class PressureCurveWidget(QtWidgets.QWidget):
+    """Capillary pressure of one cycle, with the current step marked on the curve.
+
+    Built when the tab is first shown and thrown away when it is left.
+    """
+
+    def __init__(self, diagnostics):
+        super().__init__()
+        self._diagnostics = diagnostics
+        self.cycle_id = 0
+        self.step = 0
+        self.plot_initialized = False
+
+        self._graphics = None
+        self._plot = None
+        self._pc_curve = None
+        self._pc_highlight = None
+
+        self._layout = QtWidgets.QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+
+    def set_cycle(self, cycle_id):
+        self.cycle_id = cycle_id
+        self._update_curve(self.cycle_id)
+        self._update_highlight(self.step)
+
+    def set_step(self, step):
+        self.step = step
+        self._update_highlight(self.step)
+
+    def initialize_plot(self):
+        if self.plot_initialized:
+            return
+
+        pg.setConfigOption("background", "w")
+        pg.setConfigOption("foreground", "k")
+
+        self._graphics = pg.GraphicsLayoutWidget()
+        self._plot = self._graphics.addPlot(left="Pc", bottom="Sw")
+        self._plot.showGrid(x=True, y=True, alpha=0.3)
+
+        self._pc_curve = self._add_curve(PC_COLOR)
+        self._pc_highlight = self._add_highlight(PC_COLOR)
+
+        self._layout.addWidget(self._graphics)
+        self.plot_initialized = True
+
+        self._update_curve(self.cycle_id)
+        self._update_highlight(self.step)
+
+    def delete_plot(self):
+        if not self.plot_initialized:
+            return
+
+        self.plot_initialized = False
+
+        self._layout.removeWidget(self._graphics)
+        self._graphics.clear()
+        self._graphics.setParent(None)
+        self._graphics.deleteLater()
+
+        self._graphics = None
+        self._plot = None
+        self._pc_curve = None
+        self._pc_highlight = None
+
+    def _add_curve(self, color):
+        curve = self._plot.plot(pen=pg.mkPen(color, width=2))
+        curve.curve.setSegmentedLineMode("off")
+        return curve
+
+    def _add_highlight(self, color):
+        highlight = pg.ScatterPlotItem(
+            pxMode=True, symbol="o", size=11, brush=pg.mkBrush(color), pen=pg.mkPen("w", width=2)
+        )
+        highlight.setZValue(10)
+        self._plot.addItem(highlight)
+        return highlight
+
+    def _update_curve(self, cycle_id):
+        if not self.plot_initialized:
+            return
+
+        x = self._diagnostics.cycle[cycle_id].sw
+        y = self._diagnostics.cycle[cycle_id].pc
+
+        self._plot_pc(x, y)
+
+    def _update_highlight(self, step):
+        if not self.plot_initialized:
+            return
+
+        sw = self._diagnostics.cycle[self.cycle_id].sw
+        if not 0 <= step < len(sw):
+            self._highlight_pc(np.nan, np.nan)
+            return
+
+        x = sw[step]
+        y = self._diagnostics.cycle[self.cycle_id].pc[step]
+
+        self._highlight_pc(x, y)
+
+    def _plot_pc(self, x, y):
+        x = np.asarray(x, dtype=float).ravel()
+        y = np.asarray(y, dtype=float).ravel()
+
+        finite = np.isfinite(x) & np.isfinite(y)
+        self._pc_curve.setData(x[finite], y[finite])
+
+    def _highlight_pc(self, x, y):
+        if not (np.isfinite(x) and np.isfinite(y)):
+            self._pc_highlight.setData(np.empty(0), np.empty(0))
+            return
+        self._pc_highlight.setData(np.array([float(x)]), np.array([float(y)]))
+
+
+class ElementWidget(QtWidgets.QWidget):
+    poreSelected = QtCore.Signal(int)
+    throatSelected = QtCore.Signal(int)
+
+    def __init__(self, diagnostics_properties):
+        super().__init__()
 
         pg.setConfigOption("background", "w")
         pg.setConfigOption("foreground", "k")
@@ -46,55 +401,20 @@ class DiagnosticsElementWidget(QtWidgets.QFrame):
         self.element_conn_combobox.setPlaceholderText("Go to connection")
         self.element_conn_combobox.currentTextChanged.connect(self._on_element_conn_changed)
 
-        self.cycle_combobox = QtWidgets.QComboBox()
-        for name in CYCLE_NAMES:
-            self.cycle_combobox.addItem(name)
-        self.cycle_combobox.currentIndexChanged.connect(self._on_cycle_changed)
-
-        self.step_input = QtWidgets.QSpinBox()
-        self.step_input.valueChanged.connect(self._on_step_changed)
-
-        self.status_label = QtWidgets.QLabel()
-
         element_selection_layout = QtWidgets.QHBoxLayout()
         element_selection_layout.addWidget(self.element_type_combobox)
         element_selection_layout.addWidget(QtWidgets.QLabel("ID:"))
         element_selection_layout.addWidget(self.element_id_input)
         element_selection_layout.addWidget(self.element_conn_combobox)
 
-        self.element_widget = ElementWidget()
-        self.element_widget.set_pn(self._diagnostics_properties)
+        self.element_geometry_widget = ElementGeometryWidget()
+        self.element_geometry_widget.set_pn(diagnostics_properties)
 
-        layout = QtWidgets.QFormLayout(self)
-        layout.addRow(element_selection_layout)
-        layout.addRow(self.element_widget)
-        layout.addRow("Cycle:", self.cycle_combobox)
-        layout.addRow("Step:", self.step_input)
-        layout.addRow("", self.status_label)
+        element_layout = QtWidgets.QVBoxLayout()
+        element_layout.addLayout(element_selection_layout)
+        element_layout.addWidget(self.element_geometry_widget)
 
-        self._update_step_range()
-        self._refresh()
-
-    def select_pore(self, pore_id):
-        self._select_element("Pore", pore_id)
-
-    def select_throat(self, throat_id):
-        self._select_element("Throat", throat_id)
-
-    def _select_element(self, element_type, element_id):
-        self.element_type_combobox.blockSignals(True)
-        self.element_type_combobox.setCurrentText(element_type)
-        self.element_type_combobox.blockSignals(False)
-        self.element_id_input.setText(str(element_id))
-        self._on_element_changed(str(element_id))
-
-    def set_pore(self, pore_id):
-        self.element_widget.set_pore(pore_id)
-        self._update_conn_combobox(self.element_widget.get_conns(), "Throat")
-
-    def set_throat(self, throat_id):
-        self.element_widget.set_throat(throat_id)
-        self._update_conn_combobox(self.element_widget.get_conns(), "Pore")
+        self.setLayout(element_layout)
 
     def _on_element_changed(self, text):
         if not text:
@@ -104,23 +424,16 @@ class DiagnosticsElementWidget(QtWidgets.QFrame):
             element_id = int(text)
             if self.element_type_combobox.currentText() == "Throat":
                 self.set_throat(element_id)
-                self.element_widget.update()
+                self.element_geometry_widget.update()
                 self.throatSelected.emit(element_id)
             else:
                 self.set_pore(element_id)
-                self.element_widget.update()
+                self.element_geometry_widget.update()
                 self.poreSelected.emit(element_id)
         except ElementNotFoundException:
             self.element_id_input.blockSignals(True)
             self.element_id_input.setText("")
             self.element_id_input.blockSignals(False)
-
-    def _update_conn_combobox(self, conns, element_type):
-        self.element_conn_combobox.blockSignals(True)
-        self.element_conn_combobox.clear()
-        for conn_id in conns:
-            self.element_conn_combobox.addItem(f"{element_type} {conn_id}")
-        self.element_conn_combobox.blockSignals(False)
 
     def _on_element_conn_changed(self, text):
         pattern = re.compile(r"(Throat|Pore) (\d+)")
@@ -134,41 +447,36 @@ class DiagnosticsElementWidget(QtWidgets.QFrame):
             self.element_id_input.setText(str(element_id))
             self._on_element_changed(str(element_id))
 
-    def _on_cycle_changed(self, _index):
-        self._update_step_range()
-        self._refresh()
+    def select_pore(self, pore_id):
+        self._select_element("Pore", pore_id)
 
-    def _on_step_changed(self, _value):
-        self._refresh()
+    def select_throat(self, throat_id):
+        self._select_element("Throat", throat_id)
 
-    def _update_step_range(self):
-        cycle_id = self.cycle_combobox.currentIndex()
-        self.step_input.blockSignals(True)
-        self.step_input.setMinimum(0)
-        if cycle_id >= self._diagnostics.info.n_cycles:
-            self.step_input.setMaximum(0)
-        else:
-            n_steps = self._diagnostics.info.cycle_n_steps[cycle_id]
-            self.step_input.setMaximum(max(0, n_steps - 1))
-        self.step_input.blockSignals(False)
+    def set_pore(self, pore_id):
+        self.element_geometry_widget.set_pore(pore_id)
+        self._update_conn_combobox(self.element_geometry_widget.get_conns(), "Throat")
 
-    def _refresh(self):
-        cycle_id = self.cycle_combobox.currentIndex()
-        info = self._diagnostics.info
-        if cycle_id >= info.n_cycles:
-            self.status_label.setText("No data for this cycle.")
-            return
+    def set_throat(self, throat_id):
+        self.element_geometry_widget.set_throat(throat_id)
+        self._update_conn_combobox(self.element_geometry_widget.get_conns(), "Pore")
 
-        n_steps = info.cycle_n_steps[cycle_id]
-        step = self.step_input.value()
+    def update(self):
+        self.element_geometry_widget.update()
 
-        self._diagnostics_properties.set_cycle(cycle_id)
-        if n_steps > 0:
-            self._diagnostics_properties.set_step(step)
+    def _update_conn_combobox(self, conns, element_type):
+        self.element_conn_combobox.blockSignals(True)
+        self.element_conn_combobox.clear()
+        for conn_id in conns:
+            self.element_conn_combobox.addItem(f"{element_type} {conn_id}")
+        self.element_conn_combobox.blockSignals(False)
 
-        self.element_widget.update()
-        self.status_label.setText(f"{self.cycle_combobox.currentText()} — step {step} / {max(0, n_steps - 1)}")
-        self.networkChanged.emit()
+    def _select_element(self, element_type, element_id):
+        self.element_type_combobox.blockSignals(True)
+        self.element_type_combobox.setCurrentText(element_type)
+        self.element_type_combobox.blockSignals(False)
+        self.element_id_input.setText(str(element_id))
+        self._on_element_changed(str(element_id))
 
 
 # --- copied from py_pore_flow.graphic.manual_simulation ---------------------------------
@@ -176,7 +484,7 @@ class DiagnosticsElementWidget(QtWidgets.QFrame):
 # not depend on PySide2 (it is shared with another project), so it cannot be imported.
 
 
-class ElementWidget(QtWidgets.QFrame):
+class ElementGeometryWidget(QtWidgets.QFrame):
     def __init__(self):
         super().__init__()
 

@@ -37,8 +37,8 @@ from py_pore_flow.equations.entry_pressure import (
     calculate_imbibition_piston_like_displacement_pc_network,
 )
 from py_pore_flow.network.network import initialize_pn, NetworkManager, PoreNetwork
-from py_pore_flow.output.diagnostics import DiagnosticsWriter
-from py_pore_flow.output.diagnostics_aggregate import (
+from py_pore_flow.output.diagnostics.diagnostics import DiagnosticsWriter
+from py_pore_flow.output.diagnostics.diagnostics_aggregate import (
     AggregateDiagnosticsWriter,
     LEVEL_BASIC,
     LEVEL_COMPLETE,
@@ -921,7 +921,7 @@ class StepSimulation:
         pores_filled, total_pores, percentage = self.simulation.get_oil_filled_percentage()
 
         if self.diagnostics_writer is not None:
-            self.diagnostics_writer.save_state(self.current_pc, Sw)
+            self.diagnostics_writer.save_state(self.current_pc, Sw, Krw, Kro)
         return self.current_pc, Sw, Krw, Kro, pores_filled, total_pores, percentage
 
     def get_pores_left(self):
